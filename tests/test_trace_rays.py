@@ -609,3 +609,79 @@ def test_check_path_interactions_edge_cases() -> None:
             np.zeros((1, 2, 3)),
             [999],
         )
+
+
+@pytest.mark.parametrize("use_image_method", [False, True])
+def test_zero_padded_edge_and_slot_implicit_diff(use_image_method: bool) -> None:
+    tx = jnp.array([0.0, -1.0, 1.0])
+    rx = jnp.array([2.0, 1.0, 1.0])
+    origins_1d = jnp.array([[0.0, 0.0, 0.0]])
+    vectors_1d = jnp.array([[[1.0, 0.0, 0.0]]])
+    vectors_2d_padded = jnp.array([[[1.0, 0.0, 0.0], [0.0, 0.0, 0.0]]])
+    itypes = jnp.array([1], dtype=jnp.int32)
+
+    def loss(
+        tx_v: jax.Array,
+        rx_v: jax.Array,
+        orig: jax.Array,
+        vecs: jax.Array,
+    ) -> jax.Array:
+        pts = trace_rays(
+            tx_v,
+            rx_v,
+            orig,
+            vecs,
+            interaction_types=itypes,
+            num_iters=15,
+            implicit_diff=True,
+            use_image_method=use_image_method,
+        )
+        return jnp.sum(pts)
+
+    grads_1d = jax.grad(loss, argnums=(0, 1, 2, 3))(tx, rx, origins_1d, vectors_1d)
+    grads_2d = jax.grad(loss, argnums=(0, 1, 2, 3))(
+        tx, rx, origins_1d, vectors_2d_padded
+    )
+
+    for g in grads_2d:
+        assert jnp.all(jnp.isfinite(g))
+
+    chex.assert_trees_all_close(grads_2d[0], grads_1d[0], atol=1e-4)
+    chex.assert_trees_all_close(grads_2d[1], grads_1d[1], atol=1e-4)
+    chex.assert_trees_all_close(grads_2d[2], grads_1d[2], atol=1e-4)
+    chex.assert_trees_all_close(grads_2d[3][:, :1, :], grads_1d[3], atol=1e-4)
+    chex.assert_trees_all_close(grads_2d[3][:, 1:, :], jnp.zeros((1, 1, 3)), atol=1e-6)
+
+    # Zero-padded trailing interaction slot must also have finite gradients
+    origins_slot = jnp.array([[0.0, 0.0, 0.0], [2.0, 1.0, 1.0]])
+    vectors_slot = jnp.array(
+        [
+            [[1.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+            [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+        ]
+    )
+    itypes_slot = jnp.array([1, 1], dtype=jnp.int32)
+
+    def slot_loss(
+        tx_v: jax.Array,
+        rx_v: jax.Array,
+        orig: jax.Array,
+        vecs: jax.Array,
+    ) -> jax.Array:
+        pts = trace_rays(
+            tx_v,
+            rx_v,
+            orig,
+            vecs,
+            interaction_types=itypes_slot,
+            num_iters=15,
+            implicit_diff=True,
+            use_image_method=use_image_method,
+        )
+        return jnp.sum(pts)
+
+    grads_slot = jax.grad(slot_loss, argnums=(0, 1, 2, 3))(
+        tx, rx, origins_slot, vectors_slot
+    )
+    for g in grads_slot:
+        assert jnp.all(jnp.isfinite(g))

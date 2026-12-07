@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `NaN` gradients in implicit differentiation when `object_vectors` contains zero-padded basis vectors (e.g., 1D diffraction edges padded to 2D) or zero-padded trailing interaction slots (#7).
+
 ## [0.2.0] - 2026-09-09
 
 ### Added

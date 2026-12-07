@@ -16,10 +16,17 @@ class _State(NamedTuple):
     xyz: jax.Array | None = None
 
 
+def _safe_norm(x: jax.Array, axis: int = -1, keepdims: bool = False) -> jax.Array:
+    """Compute the Euclidean norm with finite zero gradients at zero vectors."""
+    sq = jnp.sum(x * x, axis=axis, keepdims=keepdims)
+    zero = sq == 0.0
+    return jnp.where(zero, 0.0, jnp.sqrt(jnp.where(zero, 1.0, sq)))
+
+
 def _path_length(tx: jax.Array, rx: jax.Array, xyz: jax.Array) -> jax.Array:
     full = jnp.concat([tx[None, :], xyz, rx[None, :]], axis=0)
     diff = jnp.diff(full, axis=0)
-    return jnp.sum(jnp.linalg.norm(diff, axis=-1))
+    return jnp.sum(_safe_norm(diff, axis=-1))
 
 
 def _max_norm(x: jax.Array) -> jax.Array:
@@ -91,7 +98,7 @@ def _planar_info(
         v0 = object_vectors[:, 0, :]
         v1 = object_vectors[:, 1, :]
         normal = jnp.cross(v0, v1)
-        norm = jnp.linalg.norm(normal, axis=-1, keepdims=True)
+        norm = _safe_norm(normal, axis=-1, keepdims=True)
         safe_norm = jnp.where(norm == 0.0, 1.0, norm)
         n_hat = normal / safe_norm
         is_planar_geom = norm[:, 0] > 1e-7
@@ -210,7 +217,7 @@ def _grad_fn_general(
     db = jnp.diff(b, axis=-2)
     dX = dAt + db
 
-    den = jnp.linalg.norm(dX, axis=-1, keepdims=True)
+    den = _safe_norm(dX, axis=-1, keepdims=True)
     zero_den = den == 0.0
     den = jnp.where(zero_den, 1.0, den)
     num = dX
@@ -243,7 +250,7 @@ def _grad_fn_im(
         return jnp.zeros(num_interactions, dtype=xyz.dtype)
     full = jnp.concat([tx[None, :], xyz, rx[None, :]], axis=0)
     diff = jnp.diff(full, axis=0)
-    norms = jnp.linalg.norm(diff, axis=-1, keepdims=True)
+    norms = _safe_norm(diff, axis=-1, keepdims=True)
     zero_norm = norms == 0.0
     safe_norms = jnp.where(zero_norm, 1.0, norms)
     unit_dirs = diff / safe_norms
@@ -751,13 +758,22 @@ def _trace_ray_t_bwd(
             return vjp_fun_t(u)[0]
 
         v = -cotangent
-        A = jax.jacfwd(matvec)(jnp.zeros_like(v))
-        # For planar interactions, the parameters are solved in closed form (gradient is identically zero),
-        # so their corresponding rows/columns in the Hessian A are zero (singular).
-        # We add 1.0 along the diagonal for planar components so the system is strictly positive definite
-        # and invertible, without altering the solution on diffraction edge parameters.
-        reg_eye = jnp.diag(jnp.where(is_planar, 1.0, 0.0))
-        u = jax.scipy.linalg.solve(A + reg_eye, v, assume_a="pos")
+        if v.size == 0:
+            u = jnp.zeros_like(v)
+        else:
+            A = jax.jacfwd(matvec)(jnp.zeros_like(v))
+            # Planar interactions (solved in closed form) and zero-padded edge slots
+            # have identically zero rows/columns in the Hessian A. Regularize their
+            # diagonal with 1.0 and zero their RHS entries so the linear system stays
+            # strictly positive definite without altering active diffraction parameters.
+            if object_vectors.shape[1] > 0:
+                zero_edge = jnp.sum(object_vectors[:, 0, :] ** 2, axis=-1) <= 1e-14
+            else:
+                zero_edge = jnp.ones_like(is_planar, dtype=bool)
+            inactive = is_planar | zero_edge
+            v_reg = jnp.where(inactive, 0.0, v)
+            reg_eye = jnp.diag(jnp.where(inactive, 1.0, 0.0))
+            u = jax.scipy.linalg.solve(A + reg_eye, v_reg, assume_a="pos")
 
         def fun_args(
             tx_arg: jax.Array,
@@ -791,8 +807,19 @@ def _trace_ray_t_bwd(
             return vjp_fun_t_gen(u)[0]
 
         v = -cotangent
-        A = jax.jacfwd(matvec_gen)(jnp.zeros_like(v))
-        u = jax.scipy.linalg.solve(A, v, assume_a="pos")
+        if v.size == 0:
+            u = jnp.zeros_like(v)
+        else:
+            A = jax.jacfwd(matvec_gen)(jnp.zeros_like(v))
+            # Zero-padded object vectors (e.g., 1D diffraction edges padded to 2D or
+            # trailing placeholder slots) produce zero rows/columns in A. Regularize
+            # inactive DOFs so the Hessian solve remains strictly positive definite.
+            inactive = (
+                jnp.sum(object_vectors * object_vectors, axis=-1) <= 1e-14
+            ).ravel()
+            v_reg = jnp.where(inactive, 0.0, v)
+            reg_eye = jnp.diag(jnp.where(inactive, 1.0, 0.0))
+            u = jax.scipy.linalg.solve(A + reg_eye, v_reg, assume_a="pos")
 
         def fun_args_gen(*args: jax.Array) -> jax.Array:
             return _grad_fn_general(t, *args)
